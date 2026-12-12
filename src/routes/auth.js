@@ -7,17 +7,19 @@ import { csrfGuard, sameOrigin, isAdmin, normalizeEmail, validEmail, validPasswo
 import { smtpConfigured, sendReset, sendActivation } from '../services/mailer.js';
 import { guestOnly } from '../middleware.js';
 import { configured, startFlow, validFlow, exchangeCode, randomToken, safeEqual } from '../services/oidc.js';
+import { orvaEvent } from '../services/orvaEvents.js';
 
 const router = express.Router();
 const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: 'draft-8', legacyHeaders: false });
 const save = req => new Promise((resolve, reject) => req.session.save(err => err ? reject(err) : resolve()));
 
-async function completeLogin(req, res, user) {
+async function completeLogin(req, res, user, method = 'email') {
   if (user.status !== 'active' || user.activation_required) throw new Error('Account unavailable');
   if (!isAdmin(user)) user.role = 'User';
   const returnTo = req.session.returnTo;
   await new Promise((resolve, reject) => req.session.regenerate(err => err ? reject(err) : resolve()));
   await query('UPDATE users SET last_login_at=NOW() WHERE id=$1', [user.id]);
+  orvaEvent('login', user, req, { method });
   req.session.user = { id: user.id, name: user.name, email: user.email, role: user.role, status: user.status, auth_version:user.auth_version, email_verified_at:user.email_verified_at, verified_email:user.verified_email };
   let destination = safeReturnTo(returnTo, user.role === 'Administrator' ? '/admin' : '/dashboard');
   if (user.role !== 'Administrator' && destination.startsWith('/admin')) destination = '/dashboard';
@@ -52,6 +54,7 @@ router.post('/register',authLimiter,guestOnly,csrfGuard,async(req,res,next)=>{
   if(!smtpConfigured()){flash(req,'danger','Aktivasi email belum tersedia. Hubungi pengelola.');await save(req);return res.redirect(303,'/register');}
   const hash=await bcrypt.hash(password,12);
   const created=await query("INSERT INTO users(name,email,password_hash,role,status,activation_required) VALUES($1,$2,$3,'User','active',TRUE) RETURNING id,email",[name,email,hash]);
+  orvaEvent('signup', { id: created.rows[0].id, email, name }, req, { method: 'email' });
   try { await issueActivation(created.rows[0]); }
   catch(err){console.warn('activation_delivery_failed',err.code||err.name); }
   flash(req,'success','Akun dibuat. Periksa email aktivasi (termasuk spam), atau gunakan Kirim Ulang Aktivasi. Anda belum dapat masuk sebelum aktivasi.');
@@ -149,8 +152,8 @@ router.post('/reset-password',authLimiter,guestOnly,csrfGuard,async(req,res,next
 });
 router.post('/login',authLimiter,guestOnly,csrfGuard,async(req,res,next)=>{try{
  const user=(await query('SELECT * FROM users WHERE LOWER(email)=$1',[String(req.body.email||'').trim().toLowerCase()])).rows[0];
- if(!user||user.status!=='active'||!user.password_hash||!await bcrypt.compare(String(req.body.password||''),user.password_hash)){flash(req,'danger','Email atau password tidak valid.');await save(req);return res.redirect('/login');}
- if(user.activation_required){flash(req,'danger','Aktifkan email terlebih dahulu. <a href="/resend-activation">Kirim ulang aktivasi</a>.');await save(req);return res.redirect(303,'/login');}
+ if(!user||user.status!=='active'||!user.password_hash||!await bcrypt.compare(String(req.body.password||''),user.password_hash)){orvaEvent('login_failed',null,req,{method:'email',email:String(req.body.email||'').trim().toLowerCase().slice(0,254),detail:user&&user.status!=='active'?'akun tidak aktif':'email atau password salah'});flash(req,'danger','Email atau password tidak valid.');await save(req);return res.redirect('/login');}
+ if(user.activation_required){orvaEvent('login_failed',user,req,{method:'email',detail:'email belum diaktifkan'});flash(req,'danger','Aktifkan email terlebih dahulu. <a href="/resend-activation">Kirim ulang aktivasi</a>.');await save(req);return res.redirect(303,'/login');}
  await completeLogin(req,res,user);
 }catch(e){next(e);}});
 
@@ -195,16 +198,18 @@ router.get('/auth/febro/callback', authLimiter, guestOnly, async (req, res, next
       } else {
         user = (await client.query(`INSERT INTO users(name,email,password_hash,febro_sub,role,status,email_verified_at,verified_email)
           VALUES($1,$2,NULL,$3,'User','active',NOW(),$2) RETURNING *`, [identity.name, identity.email, identity.sub])).rows[0];
+        orvaEvent('signup', user, req, { method: 'google' });
       }
       await client.query('COMMIT');
     } catch (err) { await client.query('ROLLBACK'); throw err; }
     finally { client.release(); }
-    if (user) return await completeLogin(req, res, user);
+    if (user) return await completeLogin(req, res, user, 'google');
     await save(req);
     res.redirect('/auth/link');
   } catch (err) {
     delete req.session.pendingIdentity;
     console.error('SSO login failed:', err.code || err.name);
+    orvaEvent('login_failed', null, req, { method: 'google', detail: String(err.message || err.name).slice(0, 120) });
     flash(req, 'danger', 'Login tidak berhasil. Akun mungkin dibatasi atau sesi sudah kedaluwarsa. Coba masuk kembali; hubungi Administrator jika masalah berlanjut.');
     try { await save(req); res.redirect('/login'); } catch (error) { next(error); }
   }
@@ -230,11 +235,12 @@ router.post('/auth/link', authLimiter, guestOnly, async (req, res, next) => {
     const linked = await query(`UPDATE users SET febro_sub=$1, email_verified_at=NOW(),verified_email=email,updated_at=NOW()
       WHERE id=$2 AND febro_sub IS NULL AND status='active' RETURNING *`, [pending.sub, user.id]);
     if (!linked.rowCount) throw new Error('Account already linked');
-    await completeLogin(req, res, linked.rows[0]);
+    await completeLogin(req, res, linked.rows[0], 'google-link');
   } catch (err) { next(err); }
 });
 
 router.post('/logout', (req, res) => {
+  if (req.session?.user) orvaEvent('logout', req.session.user, req);
   req.session.destroy(() => res.redirect('/login'));
 });
 export default router;

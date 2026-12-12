@@ -1,5 +1,6 @@
 import { isAdmin } from './services/authSecurity.js';
 import { query } from './database.js';
+import { orvaActive } from './services/orvaEvents.js';
 
 export async function requireAuth(req, res, next) {
   if (!req.session.user) {
@@ -29,6 +30,7 @@ export async function requireAuth(req, res, next) {
     req.session.user = user;
     res.locals.currentUser = user;
     res.locals.isAdmin = user.role === 'Administrator';
+    orvaActive(user, req);
     next();
   } catch (err) {
     next(err);
