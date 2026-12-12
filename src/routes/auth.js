@@ -44,7 +44,12 @@ async function formPage(req, res, view, title, extra={}) {
   await save(req);
   res.render(view,{title,loginCSRF:req.session.loginCSRF,...extra});
 }
-router.get('/register', guestOnly, (req,res,next)=>formPage(req,res,'auth/register','Daftar Akun').catch(next));
+// Google only (2026-12-12): password sign-up, sign-in and recovery pages lead to the login page.
+const googleOnly = (req, res) => res.redirect(303, '/login');
+router.get(['/register', '/forgot-password', '/reset-password', '/resend-activation'], googleOnly);
+router.post(['/register', '/login', '/forgot-password', '/reset-password', '/resend-activation'], async (req, res, next) => {
+  try { flash(req, 'danger', 'Itinerary sekarang hanya memakai Masuk dengan Google.'); await save(req); res.redirect(303, '/login'); } catch (e) { next(e); }
+});
 router.post('/register',authLimiter,guestOnly,csrfGuard,async(req,res,next)=>{
  try {
   const name=String(req.body.name||'').trim(), email=normalizeEmail(req.body.email), password=req.body.password;
@@ -189,13 +194,8 @@ router.get('/auth/google/callback', authLimiter, guestOnly, async (req, res, nex
         user = (await client.query('UPDATE users SET email_verified_at=NOW(),verified_email=email,activation_required=FALSE WHERE id=$1 RETURNING *', [linked.id])).rows[0];
       } else if (existing) {
         if (existing.status !== 'active' || existing.google_sub) throw new Error('Account unavailable');
-        // Google verified this email. Accounts without a password (made by the Febro Account login, or never activated) are linked directly;
-        // accounts with a password confirm it once on the link page.
-        if (!existing.password_hash || existing.activation_required) {
-          user = (await client.query('UPDATE users SET google_sub=$1,email_verified_at=NOW(),verified_email=email,activation_required=FALSE,updated_at=NOW() WHERE id=$2 RETURNING *', [identity.sub, existing.id])).rows[0];
-        } else {
-          req.session.pendingIdentity = { ...identity, provider: 'google', userId: existing.id, csrf: randomToken(), expires: Date.now() + 600000 };
-        }
+        // Itinerary signs in with Google only: Google verified this email, so the existing account is linked to it.
+        user = (await client.query('UPDATE users SET google_sub=$1,email_verified_at=NOW(),verified_email=email,activation_required=FALSE,updated_at=NOW() WHERE id=$2 RETURNING *', [identity.sub, existing.id])).rows[0];
       } else {
         user = (await client.query(`INSERT INTO users(name,email,password_hash,google_sub,role,status,email_verified_at,verified_email)
           VALUES($1,$2::text,NULL,$3,'User','active',NOW(),$2::text) RETURNING *`, [identity.name, identity.email, identity.sub])).rows[0];
