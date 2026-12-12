@@ -8,6 +8,7 @@ import { smtpConfigured, sendReset, sendActivation } from '../services/mailer.js
 import { guestOnly } from '../middleware.js';
 import { configured, startFlow, validFlow, exchangeCode, randomToken, safeEqual } from '../services/oidc.js';
 import { orvaEvent } from '../services/orvaEvents.js';
+import { googleConfigured, startGoogle, exchangeGoogle } from '../services/google.js';
 
 const router = express.Router();
 const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: 'draft-8', legacyHeaders: false });
@@ -34,7 +35,7 @@ router.get('/login', guestOnly, async (req, res, next) => {
     if (!req.session.loginCSRF) req.session.loginCSRF = randomToken();
     await save(req);
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private').set('Pragma','no-cache');
-    res.render('auth/login', { title: 'Masuk', ssoEnabled: configured(), febroSSO:process.env.FEBRO_SSO_ENABLED==='true', loginCSRF:req.session.loginCSRF });
+    res.render('auth/login', { title: 'Masuk', ssoEnabled: configured(), googleEnabled: googleConfigured(), febroSSO:process.env.FEBRO_SSO_ENABLED==='true', loginCSRF:req.session.loginCSRF });
   } catch (err) { next(err); }
 });
 async function formPage(req, res, view, title, extra={}) {
@@ -157,6 +158,65 @@ router.post('/login',authLimiter,guestOnly,csrfGuard,async(req,res,next)=>{try{
  await completeLogin(req,res,user);
 }catch(e){next(e);}});
 
+// Direct Google sign-in when GOOGLE_CLIENT_ID/SECRET are set; otherwise /auth/google keeps the Febro Account route below.
+router.get('/auth/google', authLimiter, guestOnly, async (req, res, next) => {
+  if (!googleConfigured()) return next();
+  try {
+    const { flow, url } = startGoogle();
+    req.session.googleFlow = flow;
+    delete req.session.pendingIdentity;
+    await save(req);
+    res.set('Cache-Control', 'no-store').redirect(url);
+  } catch (err) { next(err); }
+});
+router.get('/auth/google/callback', authLimiter, guestOnly, async (req, res, next) => {
+  try {
+    const flow = req.session.googleFlow;
+    delete req.session.googleFlow;
+    await save(req);
+    if (!validFlow(flow, req.query.state) || req.query.error || typeof req.query.code !== 'string') throw new Error('Invalid callback');
+    const identity = await exchangeGoogle(req.query.code, flow);
+    const client = await pool.connect();
+    let user; let created = false;
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [identity.email]);
+      const result = await client.query('SELECT * FROM users WHERE google_sub=$1 OR LOWER(email)=$2 FOR UPDATE', [identity.sub, identity.email]);
+      const linked = result.rows.find(row => row.google_sub === identity.sub);
+      const existing = result.rows.find(row => row.email.toLowerCase() === identity.email);
+      if (linked) {
+        if (linked.status !== 'active') throw new Error('Account unavailable');
+        user = (await client.query('UPDATE users SET email_verified_at=NOW(),verified_email=email,activation_required=FALSE WHERE id=$1 RETURNING *', [linked.id])).rows[0];
+      } else if (existing) {
+        if (existing.status !== 'active' || existing.google_sub) throw new Error('Account unavailable');
+        // Google verified this email. Accounts without a password (made by the Febro Account login, or never activated) are linked directly;
+        // accounts with a password confirm it once on the link page.
+        if (!existing.password_hash || existing.activation_required) {
+          user = (await client.query('UPDATE users SET google_sub=$1,email_verified_at=NOW(),verified_email=email,activation_required=FALSE,updated_at=NOW() WHERE id=$2 RETURNING *', [identity.sub, existing.id])).rows[0];
+        } else {
+          req.session.pendingIdentity = { ...identity, provider: 'google', userId: existing.id, csrf: randomToken(), expires: Date.now() + 600000 };
+        }
+      } else {
+        user = (await client.query(`INSERT INTO users(name,email,password_hash,google_sub,role,status,email_verified_at,verified_email)
+          VALUES($1,$2,NULL,$3,'User','active',NOW(),$2) RETURNING *`, [identity.name, identity.email, identity.sub])).rows[0];
+        created = true;
+      }
+      await client.query('COMMIT');
+    } catch (err) { await client.query('ROLLBACK'); throw err; }
+    finally { client.release(); }
+    if (created) orvaEvent('signup', user, req, { method: 'google' });
+    if (user) return await completeLogin(req, res, user, 'google');
+    await save(req);
+    res.redirect('/auth/link');
+  } catch (err) {
+    delete req.session.pendingIdentity;
+    console.error('Google login failed:', err.code || err.name, err.message);
+    orvaEvent('login_failed', null, req, { method: 'google', detail: String(err.message || err.name).slice(0, 120) });
+    flash(req, 'danger', 'Login Google tidak berhasil. Coba lagi; hubungi Administrator jika masalah berlanjut.');
+    try { await save(req); res.redirect('/login'); } catch (error) { next(error); }
+  }
+});
+
 router.get(['/auth/febro', '/auth/google'], authLimiter, guestOnly, async (req, res, next) => {
   try {
     if (!configured()) {
@@ -232,8 +292,9 @@ router.post('/auth/link', authLimiter, guestOnly, async (req, res, next) => {
       await save(req);
       return res.redirect('/auth/link');
     }
-    const linked = await query(`UPDATE users SET febro_sub=$1, email_verified_at=NOW(),verified_email=email,updated_at=NOW()
-      WHERE id=$2 AND febro_sub IS NULL AND status='active' RETURNING *`, [pending.sub, user.id]);
+    const column = pending.provider === 'google' ? 'google_sub' : 'febro_sub';
+    const linked = await query(`UPDATE users SET ${column}=$1, email_verified_at=NOW(),verified_email=email,updated_at=NOW()
+      WHERE id=$2 AND ${column} IS NULL AND status='active' RETURNING *`, [pending.sub, user.id]);
     if (!linked.rowCount) throw new Error('Account already linked');
     await completeLogin(req, res, linked.rows[0], 'google-link');
   } catch (err) { next(err); }

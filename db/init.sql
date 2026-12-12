@@ -14,6 +14,8 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ;
 ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS febro_sub TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_users_febro_sub ON users(febro_sub) WHERE febro_sub IS NOT NULL;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL;
 
 DO $$
 BEGIN

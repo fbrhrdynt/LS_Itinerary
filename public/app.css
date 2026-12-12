@@ -863,3 +863,9 @@ label{color:var(--text)}
 @media(max-width:390px){.container{width:calc(100% - 24px)}.auth-feature-row{flex-wrap:wrap;width:100%;justify-content:center}.btn{min-height:44px}}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{transition:none!important;animation:none!important}}
 
+
+/* Google sign-in on the login page */
+.btn-google { display: flex; align-items: center; justify-content: center; gap: 10px; background: #fff; color: var(--text); border: 1px solid var(--line-strong); font-weight: 700; }
+.btn-google:hover { border-color: var(--text); }
+.auth-or { display: flex; align-items: center; gap: 12px; color: var(--muted, #667085); font-size: 13px; margin: 14px 0; }
+.auth-or::before, .auth-or::after { content: ""; flex: 1; border-top: 1px solid var(--line, #e4e7ec); }
