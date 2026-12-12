@@ -198,7 +198,7 @@ router.get('/auth/google/callback', authLimiter, guestOnly, async (req, res, nex
         }
       } else {
         user = (await client.query(`INSERT INTO users(name,email,password_hash,google_sub,role,status,email_verified_at,verified_email)
-          VALUES($1,$2,NULL,$3,'User','active',NOW(),$2) RETURNING *`, [identity.name, identity.email, identity.sub])).rows[0];
+          VALUES($1,$2::text,NULL,$3,'User','active',NOW(),$2::text) RETURNING *`, [identity.name, identity.email, identity.sub])).rows[0];
         created = true;
       }
       await client.query('COMMIT');
@@ -257,7 +257,7 @@ router.get('/auth/febro/callback', authLimiter, guestOnly, async (req, res, next
         req.session.pendingIdentity = { ...identity, userId: existing.id, csrf: randomToken(), expires: Date.now() + 600000 };
       } else {
         user = (await client.query(`INSERT INTO users(name,email,password_hash,febro_sub,role,status,email_verified_at,verified_email)
-          VALUES($1,$2,NULL,$3,'User','active',NOW(),$2) RETURNING *`, [identity.name, identity.email, identity.sub])).rows[0];
+          VALUES($1,$2::text,NULL,$3,'User','active',NOW(),$2::text) RETURNING *`, [identity.name, identity.email, identity.sub])).rows[0];
         orvaEvent('signup', user, req, { method: 'google' });
       }
       await client.query('COMMIT');
